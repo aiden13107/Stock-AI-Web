@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import warnings
 import subprocess
@@ -41,8 +42,8 @@ MIN_RETURN_STD = 0.0025     # 분봉 수익률 표준편차 >= 0.25%
 MIN_MAX_VOL_RATIO = 2.5     # 최근 구간 최대 거래량 / 20봉 평균 거래량 >= 2.5배
 
 MAX_STOCKS = None            # 15분 주기 안정 실행을 위해 권장 (전체는 None)
-MAX_WORKERS = 8
-REQUEST_DELAY = 0.05
+MAX_WORKERS = 4
+REQUEST_DELAY = 0.1
 HOLDINGS = set()
 
 BASE_DIR = PROJECT_DIR / "intraday_dynamic_results"
@@ -106,9 +107,24 @@ def save_csv_safely(data, path, index=False, index_label=None):
 
 
 # =========================================================
-# 종목 목록 조회 (미국 NASDAQ/NYSE 중심)
+# 종목 목록 조회 (미국 NASDAQ/NYSE 일반 보통주 중심)
 # =========================================================
+def is_clean_common_ticker(symbol):
+    if not symbol or not re.match(r"^[A-Z]{1,5}$", symbol):
+        return False
+    # NASDAQ 5자리 접미사 중 워런트(W), 유닛(U), 권리(R), 우선주/기타(P, Q, Z) 제외
+    if len(symbol) == 5 and symbol[-1] in {"W", "U", "R", "P", "Q", "Z"}:
+        return False
+    return True
+
+
 def get_us_tickers():
+    priority_tickers = [
+        "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD",
+        "PLTR", "COIN", "MSTR", "SMCI", "ARM", "NFLX", "INTC", "SOFI",
+        "AVGO", "MU", "QCOM", "MRVL", "LLY", "JPM", "BAC", "XOM", "COST"
+    ]
+
     urls = [
         ("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt", "|", "Symbol", "Security Name"),
         ("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt", "|", "ACT Symbol", "Security Name"),
@@ -129,27 +145,32 @@ def get_us_tickers():
             df = pd.read_csv(StringIO("\n".join(lines)), sep=sep)
             if sym_col not in df.columns:
                 continue
+            if "Test Issue" in df.columns:
+                df = df[df["Test Issue"].astype(str).str.strip() != "Y"]
+
             part = pd.DataFrame({
-                "Code": df[sym_col].astype(str).str.strip(),
+                "Code": df[sym_col].astype(str).str.strip().str.upper(),
                 "Name": df[name_col].astype(str).str.strip() if name_col in df.columns else df[sym_col].astype(str).str.strip(),
                 "Market": "US"
             })
+            part = part[part["Code"].apply(is_clean_common_ticker)]
             frames.append(part)
         except Exception as error:
             print(f"종목 목록 소스 조회 실패 ({url}): {error}")
 
     if frames:
         merged = pd.concat(frames, ignore_index=True).dropna(subset=["Code"])
-        merged = merged[merged["Code"].str.match(r"^[A-Za-z.\-]+$")]
         merged = merged.drop_duplicates(subset=["Code"]).reset_index(drop=True)
+
+        # 주요 종목을 앞쪽에 배치해 MAX_STOCKS 제한 시에도 우선 포함되도록 정렬
+        rank_map = {t: idx for idx, t in enumerate(priority_tickers)}
+        merged["_prio"] = merged["Code"].map(lambda c: rank_map.get(c, len(priority_tickers)))
+        merged = merged.sort_values(["_prio", "Code"]).drop(columns=["_prio"]).reset_index(drop=True)
+
         if not merged.empty:
             return merged
 
-    fallback = [
-        "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD",
-        "PLTR", "COIN", "MSTR", "SMCI", "ARM", "NFLX", "INTC", "SOFI"
-    ]
-    return pd.DataFrame({"Code": fallback, "Name": fallback, "Market": "US"})
+    return pd.DataFrame({"Code": priority_tickers, "Name": priority_tickers, "Market": "US"})
 
 
 # =========================================================
@@ -369,7 +390,7 @@ def run_analysis_pipeline(max_stocks=MAX_STOCKS):
             res = fut.result()
             if res is not None:
                 items.append(res)
-            if done % 200 == 0 or done == total:
+            if done % 100 == 0 or done == total:
                 print(f"  진행: [{done}/{total}] | 선정된 역동적 종목: {len(items)}개 ({time.time() - start_all:.1f}초)")
 
     if not items:
