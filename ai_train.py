@@ -108,23 +108,49 @@ def save_csv_safely(data, path, index=False, index_label=None):
 # 종목 목록 조회 (미국 NASDAQ/NYSE 중심)
 # =========================================================
 def get_us_tickers():
-    try:
-        listing_nasdaq = fdr.StockListing("NASDAQ")
-        listing_nyse = fdr.StockListing("NYSE")
-        listing = pd.concat([listing_nasdaq, listing_nyse], ignore_index=True)
+    urls = [
+        ("https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt", "|", "Symbol", "Security Name"),
+        ("https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt", "|", "ACT Symbol", "Security Name"),
+    ]
+    frames = []
+    headers = {"User-Agent": "Mozilla/5.0"}
 
-        if listing.empty:
-            return pd.DataFrame(columns=["Code", "Name", "Market"])
+    for url, sep, sym_col, name_col in urls:
+        try:
+            resp = requests.get(url, headers=headers, timeout=20)
+            resp.raise_for_status()
+            lines = [
+                line for line in resp.text.splitlines()
+                if line and not line.startswith("File Creation Time")
+            ]
+            if not lines:
+                continue
+            from io import StringIO
+            df = pd.read_csv(StringIO("\n".join(lines)), sep=sep)
+            if sym_col not in df.columns:
+                continue
+            part = pd.DataFrame({
+                "Code": df[sym_col].astype(str).str.strip(),
+                "Name": df[name_col].astype(str).str.strip() if name_col in df.columns else df[sym_col].astype(str).str.strip(),
+                "Market": "US"
+            })
+            frames.append(part)
+        except Exception as error:
+            print(f"종목 목록 소스 조회 실패 ({url}): {error}")
 
-        part = listing[["Symbol", "Name"]].dropna().drop_duplicates(subset=["Symbol"]).copy()
-        part = part.rename(columns={"Symbol": "Code"})
-        part["Market"] = "US"
-        # 특수문자/스페이스 포함 티커 제외
-        part = part[part["Code"].str.match(r"^[A-Za-z.\-]+$")]
-        return part.reset_index(drop=True)
-    except Exception as error:
-        print(f"종목 목록 조회 오류: {error}")
-        return pd.DataFrame(columns=["Code", "Name", "Market"])
+    if frames:
+        merged = pd.concat(frames, ignore_index=True).dropna(subset=["Code"])
+        merged = merged[merged["Code"].str.match(r"^[A-Za-z.\-]+$")]
+        merged = merged.drop_duplicates(subset=["Code"]).reset_index(drop=True)
+        if not merged.empty:
+            return merged
+
+    # 외부 목록 조회 실패 시 기본 주요 종목 fallback
+    fallback = [
+        "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD",
+        "PLTR", "COIN", "MSTR", "SMCI", "ARM", "NFLX", "INTC", "SOFI"
+    ]
+    return pd.DataFrame({"Code": fallback, "Name": fallback, "Market": "US"})
 
 
 # =========================================================
