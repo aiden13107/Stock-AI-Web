@@ -2,13 +2,14 @@ import os
 import time
 import warnings
 import subprocess
+from io import StringIO
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import FinanceDataReader as fdr
+import requests
 import yfinance as yf
 from dotenv import load_dotenv
 from sklearn.ensemble import (
@@ -26,7 +27,7 @@ warnings.filterwarnings("ignore")
 # 설정 (분봉 + 역동성 필터)
 # =========================================================
 INTERVAL = "15m"          # 분봉 주기: "1m", "5m", "15m", "30m", "60m"
-INTRADAY_PERIOD = "30d"  # 5m 기준 yfinance 조회 기간 (보통 최대 60d 이내 권장)
+INTRADAY_PERIOD = "30d"  # 분봉 조회 기간 (보통 최대 60d 이내 권장)
 
 BUY_THRESHOLD = 0.55
 SELL_THRESHOLD = 0.45
@@ -35,11 +36,11 @@ MIN_TRAIN_ROWS = 200
 MAX_ROWS_PER_STOCK = 2000
 
 # "밋밋하지 않고 역동적인 그래프" 판별 기준
-MIN_AVG_RANGE_PCT = 0.0035  # 평균 봉 고저폭 >= 0.35% (5분봉 기준)
+MIN_AVG_RANGE_PCT = 0.0035  # 평균 봉 고저폭 >= 0.35%
 MIN_RETURN_STD = 0.0025     # 분봉 수익률 표준편차 >= 0.25%
 MIN_MAX_VOL_RATIO = 2.5     # 최근 구간 최대 거래량 / 20봉 평균 거래량 >= 2.5배
 
-MAX_STOCKS = None           # 분봉은 전 종목보다 상위/일부 종목 선별 권장 (전체는 None)
+MAX_STOCKS = None            # 15분 주기 안정 실행을 위해 권장 (전체는 None)
 MAX_WORKERS = 8
 REQUEST_DELAY = 0.05
 HOLDINGS = set()
@@ -125,7 +126,6 @@ def get_us_tickers():
             ]
             if not lines:
                 continue
-            from io import StringIO
             df = pd.read_csv(StringIO("\n".join(lines)), sep=sep)
             if sym_col not in df.columns:
                 continue
@@ -145,7 +145,6 @@ def get_us_tickers():
         if not merged.empty:
             return merged
 
-    # 외부 목록 조회 실패 시 기본 주요 종목 fallback
     fallback = [
         "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AMD",
         "PLTR", "COIN", "MSTR", "SMCI", "ARM", "NFLX", "INTC", "SOFI"
@@ -167,7 +166,6 @@ def get_intraday_data(ticker):
         except Exception:
             old_data = pd.DataFrame()
 
-    # 최근 15분 이내 캐시면 재호출 생략
     fetched_from_remote = False
     if not old_data.empty:
         last_ts = pd.Timestamp(old_data.index.max())
@@ -258,12 +256,10 @@ def compute_intraday_features(df):
     out["Bar_Range"] = (out["High"] - out["Low"]) / out["Close"].replace(0, np.nan)
     out["Body_Ratio"] = (out["Close"] - out["Open"]) / (out["High"] - out["Low"]).replace(0, np.nan)
 
-    # 역동성 점수: 봉 변동폭 * 거래량 비율의 최근 평균
     out["Dynamic_Score"] = (
         out["Bar_Range"].fillna(0) * out["Volume_Ratio"].fillna(1).clip(0, 10)
     ).rolling(12).mean()
 
-    # 향후 2개 봉 구간 수익률
     out["Target_Return"] = out["Close"].shift(-3) / out["Close"].shift(-1) - 1
     out["Target"] = (out["Target_Return"] > 0).astype(np.int8)
 
@@ -273,7 +269,6 @@ def compute_intraday_features(df):
 
 
 def is_dynamic_enough(ind_df):
-    """그래프가 밋밋하지 않고 변동폭·거래량 움직임이 뚜렷한 종목인지 판별"""
     recent = ind_df.tail(120)
     avg_range = recent["Bar_Range"].mean()
     ret_std = recent["Return_1"].std()
@@ -454,4 +449,5 @@ def git_auto_push():
 
 if __name__ == "__main__":
     run_analysis_pipeline()
-    git_auto_push()
+    if os.getenv("GITHUB_ACTIONS") != "true":
+        git_auto_push()
