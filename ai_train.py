@@ -1,119 +1,92 @@
 import os
 import time
-import json
-import hashlib
 import warnings
 import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import requests
 import FinanceDataReader as fdr
 import yfinance as yf
 from dotenv import load_dotenv
-from pykrx import stock
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.metrics import accuracy_score, precision_score, recall_score
+from sklearn.ensemble import (
+    HistGradientBoostingClassifier,
+    HistGradientBoostingRegressor,
+)
+
+PROJECT_DIR = Path(__file__).resolve().parent
+ENV_FILE = PROJECT_DIR / ".env"
+load_dotenv(dotenv_path=ENV_FILE)
 
 warnings.filterwarnings("ignore")
 
 # =========================================================
-# 설정
+# 설정 (분봉 + 역동성 필터)
 # =========================================================
-load_dotenv()
+INTERVAL = "15m"          # 분봉 주기: "1m", "5m", "15m", "30m", "60m"
+INTRADAY_PERIOD = "30d"  # 5m 기준 yfinance 조회 기간 (보통 최대 60d 이내 권장)
 
-KRX_API_KEY = os.getenv("KRX_API_KEY", "")
-KRX_API_URL = "https://data-dbg.krx.co.kr/svc/apis/sto/stk_bydd_trd"
-
-START_DATE = "20160101"
-END_DATE = datetime.now().strftime("%Y%m%d")
-
-# 분석 대상 시장 설정 ("KR": 코스피/코스닥, "US": S&P 500)
-TARGET_MARKETS = ["KR", "US"]
-
-INITIAL_CASH = 10_000_000
-TRADING_COST = 0.0015
 BUY_THRESHOLD = 0.55
 SELL_THRESHOLD = 0.45
 
-MIN_TRAIN_YEARS = 5
-MIN_TRAIN_ROWS = 300
+MIN_TRAIN_ROWS = 200
+MAX_ROWS_PER_STOCK = 2000
 
-# 모델 파라미터
-N_ESTIMATORS = 50
-MAX_DEPTH = 6
-MIN_SAMPLES_LEAF = 20
-MAX_SAMPLES = 0.8
+# "밋밋하지 않고 역동적인 그래프" 판별 기준
+MIN_AVG_RANGE_PCT = 0.0035  # 평균 봉 고저폭 >= 0.35% (5분봉 기준)
+MIN_RETURN_STD = 0.0025     # 분봉 수익률 표준편차 >= 0.25%
+MIN_MAX_VOL_RATIO = 2.5     # 최근 구간 최대 거래량 / 20봉 평균 거래량 >= 2.5배
 
-RUN_BACKTEST = False
-MAX_STOCKS = None  # 테스트 시 종목 수 제한 (전체는 None으로 설정)
+MAX_STOCKS = None           # 분봉은 전 종목보다 상위/일부 종목 선별 권장 (전체는 None)
+MAX_WORKERS = 8
+REQUEST_DELAY = 0.05
 HOLDINGS = set()
-REQUEST_DELAY = 0.2
 
-BASE_DIR = Path("multi_stock_results")
-CACHE_DIR = BASE_DIR / "cache"
+BASE_DIR = PROJECT_DIR / "intraday_dynamic_results"
+CACHE_DIR = BASE_DIR / f"cache_{INTERVAL}"
 OUTPUT_DIR = BASE_DIR / "results"
-BACKTEST_CACHE_DIR = OUTPUT_DIR / "backtest_cache"
 
-for folder in (CACHE_DIR, OUTPUT_DIR, BACKTEST_CACHE_DIR):
+for folder in (CACHE_DIR, OUTPUT_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
-SIGNALS_FILE = OUTPUT_DIR / "latest_signals.csv"
-BACKTEST_METRICS_FILE = OUTPUT_DIR / "backtest_by_stock.csv"
-PORTFOLIO_FILE = OUTPUT_DIR / "portfolio_curve.csv"
+SIGNALS_FILE = OUTPUT_DIR / f"latest_signals_{INTERVAL}.csv"
 
 FEATURE_COLS = [
-    "Return_1", "Return_5", "Return_20", "Return_60",
-    "MA5_Ratio", "MA20_Ratio", "MA60_Ratio", "MA120_Ratio",
-    "MA_Cross", "Long_Trend",
-    "RSI", "MACD", "MACD_Diff",
+    "Return_1", "Return_3", "Return_6", "Return_12",
+    "MA5_Ratio", "MA20_Ratio", "MA60_Ratio",
+    "MA_Cross", "Trend_20_60",
+    "RSI", "MACD_Diff",
     "Volatility_20", "Volatility_60",
-    "Volume_Change", "Volume_Ratio",
-    "Daily_Range", "Open_Close_Ratio"
+    "Volume_Change", "Volume_Ratio", "Log_Volume",
+    "Bar_Range", "Body_Ratio", "Dynamic_Score"
 ]
 
 
 # =========================================================
-# 모델 및 서명 생성
+# 모델 생성
 # =========================================================
-def create_model():
-    return RandomForestClassifier(
-        n_estimators=N_ESTIMATORS,
-        max_depth=MAX_DEPTH,
-        min_samples_leaf=MIN_SAMPLES_LEAF,
-        max_samples=MAX_SAMPLES,
-        class_weight="balanced",
-        random_state=42,
-        n_jobs=-1
-    )
-    
-def create_return_model():
-    return RandomForestRegressor(
-        n_estimators=50,
+def create_classifier():
+    return HistGradientBoostingClassifier(
+        max_iter=200,
         max_depth=6,
-        min_samples_leaf=20,
-        max_samples=0.8,
-        random_state=43,
-        n_jobs=-1
+        learning_rate=0.05,
+        min_samples_leaf=80,
+        l2_regularization=1.0,
+        random_state=42
     )
 
 
-def model_signature():
-    settings = {
-        "n_estimators": N_ESTIMATORS,
-        "max_depth": MAX_DEPTH,
-        "min_samples_leaf": MIN_SAMPLES_LEAF,
-        "max_samples": MAX_SAMPLES,
-        "buy": BUY_THRESHOLD,
-        "sell": SELL_THRESHOLD,
-        "cost": TRADING_COST,
-        "features": FEATURE_COLS
-    }
-    return hashlib.md5(
-        json.dumps(settings, sort_keys=True).encode("utf-8")
-    ).hexdigest()
+def create_regressor():
+    return HistGradientBoostingRegressor(
+        max_iter=200,
+        max_depth=6,
+        learning_rate=0.05,
+        min_samples_leaf=80,
+        l2_regularization=1.0,
+        random_state=43
+    )
 
 
 # =========================================================
@@ -121,7 +94,7 @@ def model_signature():
 # =========================================================
 def save_csv_safely(data, path, index=False, index_label=None):
     path = Path(path)
-    temp_path = path.with_name(path.stem + "_temp" + path.suffix)
+    temp_path = path.with_name(f"{path.stem}_{os.getpid()}_{time.time_ns()}_temp{path.suffix}")
     data.to_csv(
         temp_path,
         index=index,
@@ -132,383 +105,230 @@ def save_csv_safely(data, path, index=False, index_label=None):
 
 
 # =========================================================
-# 데이터 수집 (KRX 및 글로벌 주식 통합)
+# 종목 목록 조회 (미국 NASDAQ/NYSE 중심)
 # =========================================================
-def fetch_krx_daily_snapshot(bas_dd):
-    if not KRX_API_KEY:
-        return pd.DataFrame()
-
-    headers = {"AUTH_KEY": KRX_API_KEY, "Accept": "application/json"}
-    params = {"basDd": bas_dd}
-
+def get_us_tickers():
     try:
-        response = requests.get(
-            KRX_API_URL, headers=headers, params=params, timeout=15
-        )
-        if response.status_code != 200:
-            return pd.DataFrame()
+        listing_nasdaq = fdr.StockListing("NASDAQ")
+        listing_nyse = fdr.StockListing("NYSE")
+        listing = pd.concat([listing_nasdaq, listing_nyse], ignore_index=True)
 
-        data = response.json().get("OutBlock_1", [])
-        if not data:
-            return pd.DataFrame()
+        if listing.empty:
+            return pd.DataFrame(columns=["Code", "Name", "Market"])
 
-        df = pd.DataFrame(data)
-        rename_map = {
-            "ISU_CD": "Ticker",
-            "ISU_SRT_CD": "Ticker",
-            "TDD_OPNPRC": "Open",
-            "TDD_HGPRC": "High",
-            "TDD_LWPRC": "Low",
-            "TDD_CLSPRC": "Close",
-            "ACC_TRDVOL": "Volume"
-        }
-        df = df.rename(columns=rename_map)
-
-        required = ["Ticker", "Open", "High", "Low", "Close", "Volume"]
-        if not all(column in df.columns for column in required):
-            return pd.DataFrame()
-
-        df = df[required].copy()
-        df["Ticker"] = df["Ticker"].astype(str).str[-6:].str.zfill(6)
-
-        for column in ["Open", "High", "Low", "Close", "Volume"]:
-            df[column] = pd.to_numeric(
-                df[column].astype(str)
-                .str.replace(",", "", regex=False)
-                .replace("-", "0"),
-                errors="coerce"
-            ).fillna(0)
-
-        df["Date"] = pd.to_datetime(bas_dd, format="%Y%m%d")
-        return df
-
+        part = listing[["Symbol", "Name"]].dropna().drop_duplicates(subset=["Symbol"]).copy()
+        part = part.rename(columns={"Symbol": "Code"})
+        part["Market"] = "US"
+        # 특수문자/스페이스 포함 티커 제외
+        part = part[part["Code"].str.match(r"^[A-Za-z.\-]+$")]
+        return part.reset_index(drop=True)
     except Exception as error:
-        print(f"KRX snapshot 오류: {error}")
-        return pd.DataFrame()
-
-
-def get_all_tickers():
-    listings = []
-    for market in TARGET_MARKETS:
-        try:
-            if market == "KR":
-                for sub in ["KOSPI", "KOSDAQ"]:
-                    listing = fdr.StockListing(sub)
-                    if listing.empty:
-                        continue
-                    part = listing[["Code", "Name"]].copy()
-                    part["Market"] = sub
-                    part["Code"] = part["Code"].astype(str).str.zfill(6)
-                    listings.append(part)
-            elif market == "US":
-                listing = fdr.StockListing("S&P500")
-                if not listing.empty:
-                    part = listing[["Symbol", "Name"]].copy()
-                    part = part.rename(columns={"Symbol": "Code"})
-                    part["Market"] = "US"
-                    listings.append(part)
-        except Exception as error:
-            print(f"{market} 종목 목록 오류: {error}")
-
-    if not listings:
+        print(f"종목 목록 조회 오류: {error}")
         return pd.DataFrame(columns=["Code", "Name", "Market"])
 
-    return pd.concat(listings, ignore_index=True).drop_duplicates(
-        subset="Code"
-    )
 
-
-
-def get_stock_data(ticker, market, krx_today_df=None):
+# =========================================================
+# 분봉 데이터 수집 및 캐싱
+# =========================================================
+def get_intraday_data(ticker):
     safe_ticker = ticker.replace("^", "_").replace(".", "_")
-    cache_file = CACHE_DIR / f"{market}_{safe_ticker}.csv"
+    cache_file = CACHE_DIR / f"US_{safe_ticker}_{INTERVAL}.csv"
 
-    try:
-        old_data = (
-            pd.read_csv(cache_file, index_col=0, parse_dates=True).sort_index()
-            if cache_file.exists()
-            else pd.DataFrame()
-        )
-    except Exception:
-        old_data = pd.DataFrame()
+    old_data = pd.DataFrame()
+    if cache_file.exists():
+        try:
+            old_data = pd.read_csv(cache_file, index_col=0, parse_dates=True).sort_index()
+        except Exception:
+            old_data = pd.DataFrame()
 
-    # 날짜 형식 통일
+    # 최근 15분 이내 캐시면 재호출 생략
+    fetched_from_remote = False
     if not old_data.empty:
-        fetch_start = (
-            old_data.index.max() + pd.Timedelta(days=1)
-        ).strftime("%Y-%m-%d")
-    else:
-        fetch_start = datetime.strptime(
-            START_DATE, "%Y%m%d"
-        ).strftime("%Y-%m-%d")
-
-    try:
-        if market in ["KOSPI", "KOSDAQ"]:
-
-            # 국내 주식
-            new_data = stock.get_market_ohlcv_by_date(
-                fetch_start.replace("-", ""),
-                END_DATE,
-                ticker
-            )
-
-            if not new_data.empty:
-                new_data = new_data.rename(columns={
-                    "시가": "Open",
-                    "고가": "High",
-                    "저가": "Low",
-                    "종가": "Close",
-                    "거래량": "Volume"
-                })[["Open", "High", "Low", "Close", "Volume"]]
-
+        last_ts = pd.Timestamp(old_data.index.max())
+        if last_ts.tzinfo is not None:
+            now_ts = pd.Timestamp.now(tz=last_ts.tzinfo)
         else:
+            now_ts = pd.Timestamp.now()
+        if (now_ts - last_ts).total_seconds() < 900:
+            return old_data, False
 
-            # 미국 주식
-            end_date = datetime.now().strftime("%Y-%m-%d")
-
-            new_data = yf.download(
-                ticker,
-                start=fetch_start,
-                end=end_date,
-                auto_adjust=False,
-                progress=False,
-                threads=False
-            )
-
-            if not new_data.empty:
-
-                if isinstance(new_data.columns, pd.MultiIndex):
-                    new_data.columns = new_data.columns.get_level_values(0)
-
-                new_data = new_data[
-                    ["Open", "High", "Low", "Close", "Volume"]
-                ].copy()
-
-            else:
-                new_data = pd.DataFrame()
-
-        # 기존 데이터와 신규 데이터 결합
-        data = (
-            new_data if old_data.empty
-            else pd.concat([old_data, new_data])
+    fetched_from_remote = True
+    try:
+        df = yf.download(
+            ticker,
+            period=INTRADAY_PERIOD,
+            interval=INTERVAL,
+            auto_adjust=False,
+            progress=False,
+            threads=False
         )
+        if df is None or df.empty:
+            return (old_data if not old_data.empty else None), fetched_from_remote
 
-        # 국내 KRX 당일 데이터 반영
-        if (
-            market in ["KOSPI", "KOSDAQ"]
-            and krx_today_df is not None
-            and not krx_today_df.empty
-        ):
-            today_row = krx_today_df[
-                krx_today_df["Ticker"] == ticker
-            ]
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
 
-            if not today_row.empty:
-                today_row = today_row.set_index("Date")[
-                    ["Open", "High", "Low", "Close", "Volume"]
-                ]
-
-                data = pd.concat([data, today_row])
-
-        if data.empty:
-            return None
-
-        # 중복 날짜 제거 및 정렬
-        data = data[
-            ~data.index.duplicated(keep="last")
-        ].sort_index()
-
-        data = data[
-            (data["Open"] > 0) &
-            (data["Close"] > 0) &
-            (data["High"] > 0) &
-            (data["Low"] > 0)
+        df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        df = df[
+            (df["Open"] > 0) &
+            (df["Close"] > 0) &
+            (df["High"] > 0) &
+            (df["Low"] > 0)
         ]
 
-        save_csv_safely(data, cache_file, index=True)
+        if df.empty:
+            return (old_data if not old_data.empty else None), fetched_from_remote
 
-        return data
+        merged = df if old_data.empty else pd.concat([old_data, df])
+        merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+        save_csv_safely(merged, cache_file, index=True)
+        return merged, fetched_from_remote
 
-    except Exception as error:
-        print(f"데이터 수집 오류 ({ticker}): {error}")
-
-        return old_data if not old_data.empty else None
-
-
-# =========================================================
-# 피처 생성
-# =========================================================
-def make_features(data):
-    df = data.copy()
-
-    df["Return_1"] = df["Close"].pct_change()
-    df["Return_5"] = df["Close"].pct_change(5)
-    df["Return_20"] = df["Close"].pct_change(20)
-    df["Return_60"] = df["Close"].pct_change(60)
-
-    for window in [5, 20, 60, 120]:
-        df[f"MA{window}"] = df["Close"].rolling(window).mean()
-        df[f"MA{window}_Ratio"] = df["Close"] / df[f"MA{window}"] - 1
-
-    df["MA_Cross"] = df["MA5"] / df["MA20"] - 1
-    df["Long_Trend"] = df["MA20"] / df["MA60"] - 1
-
-    delta = df["Close"].diff()
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
-
-    avg_gain = gain.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    avg_loss = loss.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-
-    rs = avg_gain / avg_loss.replace(0, np.nan)
-    df["RSI"] = 100 - (100 / (1 + rs))
-
-    ema12 = df["Close"].ewm(span=12, adjust=False).mean()
-    ema26 = df["Close"].ewm(span=26, adjust=False).mean()
-    df["MACD"] = ema12 - ema26
-    df["MACD_Signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
-    df["MACD_Diff"] = df["MACD"] - df["MACD_Signal"]
-
-    df["Volatility_20"] = df["Return_1"].rolling(20).std()
-    df["Volatility_60"] = df["Return_1"].rolling(60).std()
-    df["Volume_Change"] = df["Volume"].pct_change()
-    df["Volume_Ratio"] = df["Volume"] / df["Volume"].rolling(20).mean()
-
-    df["Daily_Range"] = (df["High"] - df["Low"]) / df["Close"]
-    df["Open_Close_Ratio"] = df["Close"] / df["Open"] - 1
-
-    df["Target_Return"] = df["Open"].shift(-2) / df["Open"].shift(-1) - 1
-    df["Target"] = (df["Target_Return"] > 0).astype(np.int8)
-
-    features = df[FEATURE_COLS].replace([np.inf, -np.inf], np.nan)
-    valid_features = features.dropna()
-
-    if valid_features.empty:
-        return None
-
-    latest_date = valid_features.index[-1]
-
-    trainable = df.loc[
-        (df.index.isin(valid_features.index)) &
-        (df.index < latest_date)
-    ].dropna(subset=FEATURE_COLS + ["Target_Return"])
-
-    if len(trainable) < MIN_TRAIN_ROWS:
-        return None
-
-    return df, trainable, valid_features.loc[[latest_date]], latest_date
+    except Exception:
+        return (old_data if not old_data.empty else None), fetched_from_remote
 
 
 # =========================================================
-# 백테스트 함수
+# 분봉 피처 및 역동성 계산
 # =========================================================
-def backtest_stock(trainable):
-    data = trainable.copy()
-    data["Year"] = data.index.year
+def compute_intraday_features(df):
+    out = df.copy()
+    out["Return_1"] = out["Close"].pct_change()
+    out["Return_3"] = out["Close"].pct_change(3)
+    out["Return_6"] = out["Close"].pct_change(6)
+    out["Return_12"] = out["Close"].pct_change(12)
 
-    years = sorted(data["Year"].unique())
-    if len(years) <= MIN_TRAIN_YEARS:
-        return None
+    for w in [5, 20, 60]:
+        ma = out["Close"].rolling(w).mean()
+        out[f"MA{w}_Ratio"] = out["Close"] / ma.replace(0, np.nan) - 1
 
-    all_results = []
-    position_state = 0
+    ma5 = out["Close"].rolling(5).mean()
+    ma20 = out["Close"].rolling(20).mean()
+    ma60 = out["Close"].rolling(60).mean()
+    out["MA_Cross"] = ma5 / ma20.replace(0, np.nan) - 1
+    out["Trend_20_60"] = ma20 / ma60.replace(0, np.nan) - 1
 
-    for year in years[MIN_TRAIN_YEARS:]:
-        train = data[data["Year"] < year]
-        test = data[data["Year"] == year]
+    delta = out["Close"].diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    out["RSI"] = 100 - (100 / (1 + rs))
 
-        if (
-            len(train) < MIN_TRAIN_ROWS or
-            test.empty or
-            train["Target"].nunique() < 2
-        ):
-            continue
+    ema12 = out["Close"].ewm(span=12, adjust=False).mean()
+    ema26 = out["Close"].ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    macd_sig = macd.ewm(span=9, adjust=False).mean()
+    out["MACD_Diff"] = macd - macd_sig
 
-        model = create_model()
-        X_train = train[FEATURE_COLS].to_numpy(dtype=np.float32)
-        y_train = train["Target"].to_numpy(dtype=np.int8)
-        X_test = test[FEATURE_COLS].to_numpy(dtype=np.float32)
+    out["Volatility_20"] = out["Return_1"].rolling(20).std()
+    out["Volatility_60"] = out["Return_1"].rolling(60).std()
 
-        model.fit(X_train, y_train)
+    vol_ma20 = out["Volume"].rolling(20).mean().replace(0, np.nan)
+    out["Volume_Change"] = out["Volume"].replace(0, np.nan).pct_change()
+    out["Volume_Ratio"] = out["Volume"] / vol_ma20
+    out["Log_Volume"] = np.log1p(out["Volume"].clip(lower=0))
 
-        class_index = list(model.classes_).index(1)
-        up_probs = model.predict_proba(X_test)[:, class_index]
+    out["Bar_Range"] = (out["High"] - out["Low"]) / out["Close"].replace(0, np.nan)
+    out["Body_Ratio"] = (out["Close"] - out["Open"]) / (out["High"] - out["Low"]).replace(0, np.nan)
 
-        result = pd.DataFrame(index=test.index)
-        result["Probability"] = up_probs
-        result["Actual"] = test["Target"]
-        result["Market_Return"] = test["Target_Return"]
+    # 역동성 점수: 봉 변동폭 * 거래량 비율의 최근 평균
+    out["Dynamic_Score"] = (
+        out["Bar_Range"].fillna(0) * out["Volume_Ratio"].fillna(1).clip(0, 10)
+    ).rolling(12).mean()
 
-        positions = []
-        for probability in up_probs:
-            if probability >= BUY_THRESHOLD:
-                position_state = 1
-            elif probability <= SELL_THRESHOLD:
-                position_state = 0
-            positions.append(position_state)
+    # 향후 2개 봉 구간 수익률
+    out["Target_Return"] = out["Close"].shift(-3) / out["Close"].shift(-1) - 1
+    out["Target"] = (out["Target_Return"] > 0).astype(np.int8)
 
-        result["Position"] = positions
-        previous = result["Position"].shift(1, fill_value=0)
-
-        result["Trade_Cost"] = (
-            (result["Position"] - previous).abs() * TRADING_COST
-        )
-        result["AI_Return"] = (
-            result["Position"] * result["Market_Return"] -
-            result["Trade_Cost"]
-        )
-        result["BuyHold_Return"] = result["Market_Return"]
-
-        all_results.append(result)
-
-    if not all_results:
-        return None
-
-    return pd.concat(all_results).sort_index()
+    out[FEATURE_COLS] = out[FEATURE_COLS].replace([np.inf, -np.inf], np.nan)
+    out["Target_Return"] = out["Target_Return"].replace([np.inf, -np.inf], np.nan)
+    return out
 
 
-def get_cached_backtest(ticker, trainable):
-    cache_file = BACKTEST_CACHE_DIR / f"{ticker}.csv"
-    metadata_file = BACKTEST_CACHE_DIR / f"{ticker}.json"
+def is_dynamic_enough(ind_df):
+    """그래프가 밋밋하지 않고 변동폭·거래량 움직임이 뚜렷한 종목인지 판별"""
+    recent = ind_df.tail(120)
+    avg_range = recent["Bar_Range"].mean()
+    ret_std = recent["Return_1"].std()
+    max_vol_ratio = recent["Volume_Ratio"].max()
 
-    signature = {
-        "last_date": trainable.index.max().strftime("%Y-%m-%d"),
-        "rows": int(len(trainable)),
-        "model": model_signature()
-    }
+    if pd.isna(avg_range) or pd.isna(ret_std) or pd.isna(max_vol_ratio):
+        return False, 0.0
 
-    if cache_file.exists() and metadata_file.exists():
-        try:
-            old_signature = json.loads(
-                metadata_file.read_text(encoding="utf-8")
-            )
-            if old_signature == signature:
-                cached = pd.read_csv(
-                    cache_file, index_col=0, parse_dates=True
-                )
-                print(f"  백테스트 캐시 사용: {ticker}")
-                return cached
-        except Exception:
-            pass
-
-    result = backtest_stock(trainable)
-    if result is None:
-        return None
-
-    save_csv_safely(result, cache_file, index=True)
-    metadata_file.write_text(
-        json.dumps(signature, ensure_ascii=False, indent=2),
-        encoding="utf-8"
+    passed = (
+        avg_range >= MIN_AVG_RANGE_PCT and
+        ret_std >= MIN_RETURN_STD and
+        max_vol_ratio >= MIN_MAX_VOL_RATIO
     )
-    return result
+    score = float(avg_range * 1000 + ret_std * 1000 + min(max_vol_ratio, 10.0))
+    return passed, score
 
 
 # =========================================================
-# 메인 분석 파이프라인
+# 종목 전처리 워커
+# =========================================================
+def prepare_dynamic_stock(row_tuple):
+    ticker = str(row_tuple.Code)
+    name = row_tuple.Name
+    market = row_tuple.Market
+
+    fetched = False
+    try:
+        data, fetched = get_intraday_data(ticker)
+        if fetched and REQUEST_DELAY > 0:
+            time.sleep(REQUEST_DELAY)
+
+        if data is None or len(data) < 250:
+            return None
+
+        ind = compute_intraday_features(data)
+        passed, dyn_score = is_dynamic_enough(ind)
+        if not passed:
+            return None
+
+        valid_latest = ind[FEATURE_COLS].dropna()
+        if valid_latest.empty:
+            return None
+
+        latest_ts = valid_latest.index[-1]
+        X_latest = valid_latest.loc[[latest_ts]].to_numpy(dtype=np.float32)
+
+        trainable = ind.loc[ind.index < latest_ts].dropna(subset=FEATURE_COLS + ["Target_Return"])
+        if len(trainable) < MIN_TRAIN_ROWS:
+            return None
+
+        if len(trainable) > MAX_ROWS_PER_STOCK:
+            trainable = trainable.tail(MAX_ROWS_PER_STOCK)
+
+        y_ret = np.clip(trainable["Target_Return"].to_numpy(dtype=np.float32), -0.25, 0.25)
+
+        return {
+            "ticker": ticker,
+            "name": name,
+            "market": market,
+            "datetime": str(latest_ts),
+            "close": float(data.loc[latest_ts, "Close"]),
+            "dynamic_score": round(dyn_score, 4),
+            "X_train": trainable[FEATURE_COLS].to_numpy(dtype=np.float32),
+            "y_class": trainable["Target"].to_numpy(dtype=np.int8),
+            "y_return": y_ret,
+            "X_latest": X_latest,
+            "train_rows": len(trainable)
+        }
+
+    except Exception:
+        if fetched and REQUEST_DELAY > 0:
+            time.sleep(REQUEST_DELAY)
+        return None
+
+
+# =========================================================
+# 메인 파이프라인
 # =========================================================
 def run_analysis_pipeline(max_stocks=MAX_STOCKS):
-    tickers = get_all_tickers()
-
+    start_all = time.time()
+    tickers = get_us_tickers()
     if tickers.empty:
         print("종목 목록을 가져오지 못했습니다.")
         return
@@ -517,131 +337,87 @@ def run_analysis_pipeline(max_stocks=MAX_STOCKS):
         tickers = tickers.head(max_stocks)
 
     total = len(tickers)
-    print(f"분석 대상 종목: {total}개 (KR + US 통합)")
-    print(f"백테스트 실행: {RUN_BACKTEST}")
+    print(f"[1/3] {INTERVAL} 분봉 수집 및 역동적 종목 필터링 시작 ({total}개 대상, 워커 {MAX_WORKERS})")
 
-    krx_today_df = fetch_krx_daily_snapshot(END_DATE)
+    items = []
+    done = 0
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        futures = [executor.submit(prepare_dynamic_stock, r) for r in tickers.itertuples(index=False)]
+        for fut in as_completed(futures):
+            done += 1
+            res = fut.result()
+            if res is not None:
+                items.append(res)
+            if done % 200 == 0 or done == total:
+                print(f"  진행: [{done}/{total}] | 선정된 역동적 종목: {len(items)}개 ({time.time() - start_all:.1f}초)")
 
-    signal_dict = {}
-    if SIGNALS_FILE.exists():
-        try:
-            old_signals = pd.read_csv(
-                SIGNALS_FILE, dtype={"Ticker": str}
-            )
-            if not old_signals.empty:
-                for _, row in old_signals.iterrows():
-                    signal_dict[str(row["Ticker"])] = row.to_dict()
-        except Exception as error:
-            print(f"기존 신호 로드 오류: {error}")
+    if not items:
+        print("역동성 기준을 통과한 종목이 없습니다. 기준값(MIN_AVG_RANGE_PCT 등)을 낮춰보세요.")
+        return
 
-    backtest_results = []
+    print(f"\n[2/3] {len(items)}개 역동적 종목 데이터 병합 및 통합 모델 학습...")
+    X_train_all = np.vstack([x["X_train"] for x in items])
+    y_class_all = np.concatenate([x["y_class"] for x in items])
+    y_return_all = np.concatenate([x["y_return"] for x in items])
 
-    for i, row in enumerate(tickers.itertuples(index=False), start=1):
-        ticker = str(row.Code)
-        name = row.Name
-        market = row.Market
+    clf = create_classifier()
+    clf.fit(X_train_all, y_class_all)
 
-        print(f"[{i}/{total}] {name} ({ticker} / {market}) 분석")
+    reg = create_regressor()
+    reg.fit(X_train_all, y_return_all)
 
-        start_time = time.time()
+    del X_train_all, y_class_all, y_return_all
 
-        try:
-            data = get_stock_data(ticker, market, krx_today_df)
-            if data is None or len(data) < 400:
-                print("  데이터 부족")
-                continue
+    print(f"[3/3] {len(items)}개 종목 일괄 예측...")
+    X_latest_all = np.vstack([x["X_latest"] for x in items])
+    idx_up = list(clf.classes_).index(1)
+    probs = clf.predict_proba(X_latest_all)[:, idx_up]
+    exp_rets = np.clip(reg.predict(X_latest_all), -0.5, 0.5)
 
-            feature_result = make_features(data)
-            if feature_result is None:
-                print("  피처 또는 학습 데이터 부족")
-                continue
+    rows = []
+    for item, p, r in zip(items, probs, exp_rets):
+        p = float(p)
+        r = float(r)
+        holding = item["ticker"] in HOLDINGS
 
-            df, trainable, latest_features, latest_date = feature_result
+        if holding and p <= SELL_THRESHOLD:
+            signal = "매도 검토"
+        elif not holding and p >= BUY_THRESHOLD:
+            signal = "매수 검토"
+        elif holding:
+            signal = "보유"
+        else:
+            signal = "관망"
 
-            if trainable["Target"].nunique() < 2:
-                print("  Target 클래스 부족")
-                continue
+        rows.append({
+            "Ticker": item["ticker"],
+            "Name": item["name"],
+            "Market": item["market"],
+            "Datetime": item["datetime"],
+            "Close": item["close"],
+            "Dynamic_Score": item["dynamic_score"],
+            "Up_Probability": round(p, 4),
+            "Down_Probability": round(1.0 - p, 4),
+            "Expected_Return_Pct": round(r * 100, 2),
+            "Holding": holding,
+            "Signal": signal,
+            "Training_Data": item["train_rows"]
+        })
 
-            X_train = trainable[FEATURE_COLS].to_numpy(dtype=np.float32)
-            y_train = trainable["Target"].to_numpy(dtype=np.int8)
-            X_latest = latest_features[FEATURE_COLS].to_numpy(dtype=np.float32)
+    out_df = pd.DataFrame(rows).sort_values(["Dynamic_Score", "Up_Probability"], ascending=False)
+    save_csv_safely(out_df, SIGNALS_FILE)
 
-            # 분류 모델 (상승 확률 예측)
-            model = create_model()
-            model.fit(X_train, y_train)
-            class_index = list(model.classes_).index(1)
-            up_prob = float(model.predict_proba(X_latest)[0][class_index])
-            down_prob = 1.0 - up_prob
-
-            # 회귀 모델 (수익률 예측)
-            return_model = create_return_model()
-            y_return = trainable["Target_Return"].to_numpy(dtype=np.float32)
-            return_model.fit(X_train, y_return)
-            expected_return = float(return_model.predict(X_latest)[0])
-            expected_return = float(np.clip(expected_return, -1.0, 1.0))
-
-            holding = ticker in HOLDINGS
-            if holding and up_prob <= SELL_THRESHOLD:
-                signal = "매도 검토"
-            elif not holding and up_prob >= BUY_THRESHOLD:
-                signal = "매수 검토"
-            elif holding:
-                signal = "보유"
-            else:
-                signal = "관망"
-
-            signal_dict[ticker] = {
-                "Ticker": ticker,
-                "Name": name,
-                "Market": market,
-                "Date": latest_date.strftime("%Y-%m-%d"),
-                "Close": float(df.loc[latest_date, "Close"]),
-                "Up_Probability": round(up_prob, 4),
-                "Down_Probability": round(down_prob, 4),
-                "Expected_Return": round(expected_return, 6),
-                "Expected_Return_Pct": round(expected_return * 100, 2),
-                "Holding": holding,
-                "Signal": signal,
-                "Training_Data": len(trainable)
-            }
-
-            if RUN_BACKTEST:
-                backtest = get_cached_backtest(ticker, trainable)
-                if backtest is not None and not backtest.empty:
-                    backtest["Ticker"] = ticker
-                    backtest["Name"] = name
-                    backtest["Market"] = market
-                    backtest_results.append(backtest)
-
-            elapsed = time.time() - start_time
-            print(
-                f"  완료 | 상승확률={up_prob:.3f} | "
-                f"학습행={len(trainable)} | {elapsed:.1f}초"
-            )
-
-        except Exception as error:
-            print(f"  오류 ({ticker}): {error}")
-
-        time.sleep(REQUEST_DELAY)
-
-    if signal_dict:
-        signals = pd.DataFrame(list(signal_dict.values()))
-        signals = signals.sort_values("Up_Probability", ascending=False)
-        save_csv_safely(signals, SIGNALS_FILE)
-
-    print("\n분석 완료! 결과 폴더:", OUTPUT_DIR.resolve())
+    print(f"\n완료! 총 소요시간: {time.time() - start_all:.1f}초")
+    print(f"저장 파일: {SIGNALS_FILE.resolve()}")
 
 
-# =========================================================
-# GitHub 자동 업로드
-# =========================================================
 def git_auto_push():
     print("\nGitHub 결과 업로드 시작")
     try:
-        subprocess.run(["git", "add", "multi_stock_results/results/"], check=True)
-        today = datetime.now().strftime("%Y-%m-%d")
+        subprocess.run(["git", "add", "intraday_dynamic_results/results/"], check=True)
+        today = datetime.now().strftime("%Y-%m-%d %H:%M")
         subprocess.run(
-            ["git", "commit", "--allow-empty", "-m", f"Auto-update stock analysis results (KR+US): {today}"],
+            ["git", "commit", "--allow-empty", "-m", f"Auto-update {INTERVAL} dynamic signals: {today}"],
             check=True
         )
         subprocess.run(["git", "push", "origin", "main"], check=True)
