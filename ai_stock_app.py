@@ -22,6 +22,22 @@ INITIAL_CASH = 10_000_000
 # =========================================================
 # 2. 데이터 로드 및 정리
 # =========================================================
+def normalize_ticker(val: str) -> str:
+    s = str(val).strip().upper()
+    if s.isdigit() and len(s) < 6:
+        return s.zfill(6)
+    return s
+
+
+def normalize_market_group(market_val: str) -> str:
+    m = str(market_val).strip().upper()
+    if m in {"KR", "KOSPI", "KOSDAQ", "KONEX"}:
+        return "KR"
+    if m in {"US", "NASDAQ", "NYSE", "AMEX"}:
+        return "US"
+    return m if m else "UNKNOWN"
+
+
 def load_signals():
     if not SIGNALS_FILE.exists():
         return None
@@ -32,7 +48,6 @@ def load_signals():
         encoding="utf-8-sig"
     )
 
-    # 컬럼명 호환 처리 (Dynamism_Score -> Dynamic_Score)
     if "Dynamic_Score" not in df.columns and "Dynamism_Score" in df.columns:
         df["Dynamic_Score"] = df["Dynamism_Score"]
 
@@ -54,9 +69,10 @@ def load_signals():
         st.error(f"CSV에 필요한 컬럼이 없습니다: {missing_columns}")
         return None
 
-    df["Ticker"] = df["Ticker"].fillna("").astype(str).str.strip().str.upper()
+    df["Ticker"] = df["Ticker"].fillna("").apply(normalize_ticker)
     df["Name"] = df["Name"].fillna("").astype(str).str.strip()
     df["Market"] = df["Market"].fillna("").astype(str).str.strip().str.upper()
+    df["Market_Group"] = df["Market"].apply(normalize_market_group)
     df["Date"] = df["Date"].fillna("").astype(str).str.strip()
 
     for col in ["Up_Probability", "Expected_Return_Pct", "Close", "Dynamic_Score"]:
@@ -84,7 +100,7 @@ def run_streamlit_app():
     )
 
     st.title("⚡ AI 일봉 역동적 상승 유망 종목 대시보드")
-    st.caption("일봉(1d) 데이터와 역동성 지표를 기반으로 움직임이 살아있는 종목을 분석합니다.")
+    st.caption("국내(KR/KOSPI/KOSDAQ) 및 미국(US) 일봉 데이터와 역동성 지표를 기반으로 움직임이 살아있는 종목을 표시합니다.")
 
     signals = load_signals()
 
@@ -108,12 +124,12 @@ def run_streamlit_app():
 
         holdings_input = st.text_input(
             "보유 종목 코드",
-            placeholder="예: AAPL, MSFT, NVDA, TSLA",
-            help="보유 중인 티커를 쉼표로 구분해 입력하세요."
+            placeholder="예: 005930, 000660, AAPL, NVDA",
+            help="보유 중인 국내 6자리 종목코드 또는 미국 티커를 쉼표로 구분해 입력하세요."
         )
 
         user_holdings = {
-            x.strip().upper()
+            normalize_ticker(x)
             for x in holdings_input.split(",")
             if x.strip()
         }
@@ -160,7 +176,7 @@ def run_streamlit_app():
         st.write("매도 검토: 상승확률 ≤ 45%")
 
     def dynamic_signal(row):
-        ticker = str(row["Ticker"]).strip().upper()
+        ticker = normalize_ticker(row["Ticker"])
         up_prob = row["Up_Probability"]
         holding = ticker in user_holdings
 
@@ -177,7 +193,6 @@ def run_streamlit_app():
     signals["Signal"] = signals.apply(dynamic_signal, axis=1)
     signals["보유여부"] = signals["Ticker"].isin(user_holdings)
 
-    # 역동성 및 확률 필터 적용
     dynamic_mask = pd.Series(True, index=signals.index)
     if has_dynamic:
         dynamic_mask &= signals["역동성 점수"].fillna(-1) >= min_dynamic_score
@@ -190,6 +205,9 @@ def run_streamlit_app():
         active_signals = signals.copy()
         st.info("슬라이더 조건에 맞는 종목이 없어 전체 분석 종목을 표시합니다.")
 
+    kr_active = active_signals[active_signals["Market_Group"] == "KR"].copy()
+    kr_all = signals[signals["Market_Group"] == "KR"].copy()
+
     # =====================================================
     # 5. 데이터 진단
     # =====================================================
@@ -197,13 +215,18 @@ def run_streamlit_app():
         st.write("읽어온 파일:")
         st.code(str(SIGNALS_FILE.resolve()))
 
-        st.write("전체 종목 수:", len(signals), "| 필터 통과 종목 수:", len(active_signals))
+        st.write(
+            "전체 종목 수:", len(signals),
+            "| 국내 종목 수:", len(kr_all),
+            "| 필터 통과 종목 수:", len(active_signals),
+            "(국내:", len(kr_active), "개)"
+        )
 
-        st.write("시장별 종목 수:")
+        st.write("시장 구분별 종목 수:")
         st.dataframe(
-            active_signals["Market"]
+            active_signals["Market_Group"]
             .value_counts(dropna=False)
-            .rename_axis("Market")
+            .rename_axis("시장 구분")
             .reset_index(name="종목 수"),
             hide_index=True
         )
@@ -220,13 +243,17 @@ def run_streamlit_app():
     buy_candidates = active_signals[active_signals["Signal"] == "매수 검토"]
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("역동적 대상 종목", f"{len(active_signals):,}개", delta=f"전체 {len(signals):,}개 중")
+    col1.metric(
+        "역동적 대상 종목",
+        f"{len(active_signals):,}개",
+        delta=f"국내 {len(kr_active):,}개 포함"
+    )
     col2.metric("매수 검토 종목", f"{len(buy_candidates):,}개")
 
     latest_date = active_signals["Date"].dropna().max() if not active_signals["Date"].dropna().empty else "-"
     col3.metric("기준 일자", str(latest_date))
 
-    if has_dynamic:
+    if has_dynamic and not active_signals.empty:
         top_dyn = active_signals.sort_values("역동성 점수", ascending=False).iloc[0]
         col4.metric("최고 역동성 종목", f"{top_dyn['Ticker']} ({top_dyn['역동성 점수']}점)")
     else:
@@ -238,23 +265,36 @@ def run_streamlit_app():
     # =====================================================
     # 7. 탭
     # =====================================================
-    tab1, tab2, tab3 = st.tabs([
+    tab1, tab2, tab3, tab4 = st.tabs([
         "🔥 역동적 상승 유망 종목",
+        "🇰🇷 국내 역동적 종목",
         "📊 모의투자 성과",
         "🔍 전체 종목 검색"
     ])
 
+    rename_map = {
+        "Ticker": "종목코드",
+        "Name": "종목명",
+        "Market": "시장",
+        "Date": "기준일",
+        "Close": "종가",
+        "역동성 점수": "역동성 점수",
+        "상승확률(%)": "상승확률(%)",
+        "예상 상승률(%)": "예상 상승률(%)",
+        "Signal": "AI 시그널"
+    }
+
     with tab1:
-        st.subheader("AI 일봉 역동적 종목 랭킹")
+        st.subheader("AI 일봉 역동적 종목 랭킹 (전체 시장)")
 
         f_col1, f_col2, f_col3 = st.columns(3)
 
         with f_col1:
-            market_options = sorted(active_signals["Market"].dropna().unique().tolist())
-            market_filter = st.multiselect(
-                "시장 선택",
-                options=market_options,
-                default=market_options
+            group_options = sorted(active_signals["Market_Group"].dropna().unique().tolist())
+            group_filter = st.multiselect(
+                "시장 구분 선택 (KR / US)",
+                options=group_options,
+                default=group_options
             )
 
         with f_col2:
@@ -269,10 +309,10 @@ def run_streamlit_app():
             sort_choices = ["상승확률(%)", "예상 상승률(%)"]
             if has_dynamic:
                 sort_choices = ["역동성 점수", "상승확률(%)", "예상 상승률(%)"]
-            sort_by = st.selectbox("정렬 기준", options=sort_choices, index=0)
+            sort_by = st.selectbox("정렬 기준", options=sort_choices, index=0, key="tab1_sort")
 
         filtered = active_signals[
-            active_signals["Market"].isin(market_filter)
+            active_signals["Market_Group"].isin(group_filter)
             & active_signals["Signal"].isin(signal_filter)
         ].copy()
 
@@ -293,17 +333,6 @@ def run_streamlit_app():
         if filtered.empty:
             st.warning("선택한 시장 및 시그널 조건에 해당하는 종목이 없습니다.")
         else:
-            rename_map = {
-                "Ticker": "종목코드",
-                "Name": "종목명",
-                "Market": "시장",
-                "Date": "기준일",
-                "Close": "종가",
-                "역동성 점수": "역동성 점수",
-                "상승확률(%)": "상승확률(%)",
-                "예상 상승률(%)": "예상 상승률(%)",
-                "Signal": "AI 시그널"
-            }
             st.dataframe(
                 filtered[display_cols].rename(columns=rename_map),
                 width="stretch",
@@ -311,6 +340,39 @@ def run_streamlit_app():
             )
 
     with tab2:
+        st.subheader("🇰🇷 국내 종목 역동적 랭킹")
+        if kr_all.empty:
+            st.warning("CSV 데이터에 국내(KR / KOSPI / KOSDAQ) 종목이 포함되어 있지 않습니다. 분석 스크립트에서 국내 종목이 함께 생성되었는지 확인해 주세요.")
+        else:
+            kr_sub_markets = sorted(kr_active["Market"].dropna().unique().tolist())
+            selected_kr_markets = st.multiselect(
+                "국내 세부 시장 선택",
+                options=kr_sub_markets if kr_sub_markets else sorted(kr_all["Market"].dropna().unique().tolist()),
+                default=kr_sub_markets if kr_sub_markets else sorted(kr_all["Market"].dropna().unique().tolist()),
+                key="kr_market_filter"
+            )
+
+            kr_view = kr_active[kr_active["Market"].isin(selected_kr_markets)].copy()
+            sort_col_kr = "역동성 점수" if has_dynamic else "상승확률(%)"
+            kr_view = kr_view.sort_values(
+                [sort_col_kr, "상승확률(%)"], ascending=[False, False]
+            ).head(50)
+
+            kr_cols = [
+                c for c in [
+                    "Ticker", "Name", "Market", "Date", "Close",
+                    "역동성 점수", "상승확률(%)", "예상 상승률(%)", "Signal"
+                ]
+                if c in kr_view.columns
+            ]
+            st.write(f"표시 국내 종목: {len(kr_view)}개 (전체 국내 {len(kr_all):,}개 중 필터 통과 {len(kr_active):,}개)")
+            st.dataframe(
+                kr_view[kr_cols].rename(columns=rename_map),
+                width="stretch",
+                hide_index=True
+            )
+
+    with tab3:
         if CURVE_FILE.exists() and METRICS_FILE.exists():
             curve_df = pd.read_csv(CURVE_FILE)
             metrics_df = pd.read_csv(METRICS_FILE, dtype={"Ticker": str})
@@ -322,6 +384,7 @@ def run_streamlit_app():
                 st.line_chart(curve_df.set_index("Date")["Equity"])
 
             if not metrics_df.empty:
+                metrics_df["Ticker"] = metrics_df["Ticker"].apply(normalize_ticker)
                 metrics_df["AI 수익률(%)"] = (metrics_df["AI_Return"] * 100).round(2)
                 metrics_df["단순보유 수익률(%)"] = (metrics_df["BuyHold_Return"] * 100).round(2)
                 metrics_df["최대낙폭 MDD(%)"] = (metrics_df["MDD"] * 100).round(2)
@@ -341,40 +404,17 @@ def run_streamlit_app():
         else:
             st.info("백테스트 결과 파일이 아직 없습니다.")
 
-    with tab3:
-        st.subheader("전체 분석 종목 검색")
+    with tab4:
+        st.subheader("전체 분석 종목 검색 (국내 + 미국)")
 
         search_query = st.text_input(
             "종목명 또는 티커 검색",
-            placeholder="예: AAPL, MSFT, Apple"
+            placeholder="예: 삼성전자, 005930, AAPL, NVDA"
         )
 
         search_market = st.selectbox(
-            "검색 시장",
-            options=["전체"] + sorted(signals["Market"].dropna().unique().tolist())
+            "검색 시장 구분",
+            options=["전체", "KR (국내)", "US (미국)"]
         )
 
-        res = signals.copy()
-        if search_market != "전체":
-            res = res[res["Market"] == search_market]
-
-        if search_query.strip():
-            query = search_query.strip()
-            res = res[
-                res["Name"].str.contains(query, case=False, na=False)
-                | res["Ticker"].str.contains(query, case=False, na=False)
-            ]
-
-        st.write(f"검색 결과: {len(res)}개")
-        search_cols = [
-            c for c in [
-                "Ticker", "Name", "Market", "Date", "Close",
-                "역동성 점수", "상승확률(%)", "예상 상승률(%)", "Signal"
-            ]
-            if c in res.columns
-        ]
-        st.dataframe(res[search_cols], width="stretch", hide_index=True)
-
-
-if __name__ == "__main__":
-    run_streamlit_app()
+        res
