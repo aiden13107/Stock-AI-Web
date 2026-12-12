@@ -1,8 +1,9 @@
+
 name: Update Intraday Dynamic Signals
 
 on:
   schedule:
-    - cron: "15,30,45,0 * * * *"
+    - cron: "0,15,30,45 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,14 +16,14 @@ concurrency:
 jobs:
   run-analysis:
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -33,20 +34,22 @@ jobs:
 
       - name: Run analysis script
         env:
-          KRX_ID: ${{ secrets.KRX_ID }}
-          KRX_PW: ${{ secrets.KRX_PW }}
+          KR​X_ID: ${{ secrets.KRX_ID }}
+          KR​X_PW: ${{ secrets.KRX_PW }}
           KRX_API_KEY: ${{ secrets.KRX_API_KEY }}
-        run: python ai_train.py
+        run: python -u ai_train.py
 
       - name: Commit and push results
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
+
           git add -f intraday_dynamic_results/results/
+
           if ! git diff --cached --quiet; then
-            git commit -m "Auto-update signals ($(date -u '+%Y-%m-%d %H:%M UTC'))"
+            git commit -m "Auto-update intraday signals"
             git pull --rebase origin main
-            git push
+            git push origin HEAD:main
           else
-            echo "변경된 결과가 없어 커밋을 건너뜁니다."
+            echo "변경된 결과가 없습니다."
           fi
