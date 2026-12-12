@@ -32,6 +32,10 @@ def load_signals():
         encoding="utf-8-sig"
     )
 
+    # 컬럼명 호환 처리 (Dynamism_Score -> Dynamic_Score)
+    if "Dynamic_Score" not in df.columns and "Dynamism_Score" in df.columns:
+        df["Dynamic_Score"] = df["Dynamism_Score"]
+
     if "Date" not in df.columns and "Datetime" in df.columns:
         df["Date"] = pd.to_datetime(df["Datetime"], errors="coerce").dt.strftime("%Y-%m-%d")
 
@@ -63,6 +67,8 @@ def load_signals():
 
     df["상승확률(%)"] = (df["Up_Probability"] * 100).round(2)
     df["예상 상승률(%)"] = df["Expected_Return_Pct"].round(2)
+    if "Dynamic_Score" in df.columns:
+        df["역동성 점수"] = df["Dynamic_Score"].round(2)
 
     return df
 
@@ -72,13 +78,13 @@ def load_signals():
 # =========================================================
 def run_streamlit_app():
     st.set_page_config(
-        page_title="AI 일봉 주식 예측 대시보드",
-        page_icon="📈",
+        page_title="AI 일봉 역동적 종목 대시보드",
+        page_icon="⚡",
         layout="wide"
     )
 
-    st.title("📈 AI 일봉 상승 유망 종목 대시보드")
-    st.caption("일봉(1d) 데이터와 역동성 필터를 적용한 미국 주식 분석 결과를 표시합니다.")
+    st.title("⚡ AI 일봉 역동적 상승 유망 종목 대시보드")
+    st.caption("일봉(1d) 데이터와 역동성 지표를 기반으로 움직임이 살아있는 종목을 분석합니다.")
 
     signals = load_signals()
 
@@ -92,31 +98,7 @@ def run_streamlit_app():
         return
 
     # =====================================================
-    # 4. 데이터 진단
-    # =====================================================
-    with st.expander("데이터 상태 확인", expanded=False):
-        st.write("읽어온 파일:")
-        st.code(str(SIGNALS_FILE.resolve()))
-
-        st.write("전체 종목 수:", len(signals))
-
-        st.write("시장별 종목 수:")
-        st.dataframe(
-            signals["Market"]
-            .value_counts(dropna=False)
-            .rename_axis("Market")
-            .reset_index(name="종목 수"),
-            hide_index=True
-        )
-
-        preview_cols = [
-            c for c in ["Ticker", "Name", "Market", "Date", "Close", "Dynamic_Score", "상승확률(%)", "예상 상승률(%)"]
-            if c in signals.columns
-        ]
-        st.dataframe(signals[preview_cols].head(20), use_container_width=True, hide_index=True)
-
-    # =====================================================
-    # 5. 보유 종목 입력 및 시그널 계산
+    # 4. 사이드바: 보유 종목 + 역동성 필터 설정
     # =====================================================
     BUY_THRESHOLD = 0.55
     SELL_THRESHOLD = 0.45
@@ -141,6 +123,38 @@ def run_streamlit_app():
 
         st.divider()
 
+        st.header("⚡ 역동성 필터 (밋밋한 종목 제외)")
+        has_dynamic = "역동성 점수" in signals.columns and signals["역동성 점수"].notna().any()
+
+        if has_dynamic:
+            min_score_val = float(signals["역동성 점수"].quantile(0.25))
+            max_score_val = float(signals["역동성 점수"].max())
+            if min_score_val >= max_score_val:
+                min_score_val = 0.0
+                max_score_val = max(10.0, min_score_val + 1.0)
+
+            min_dynamic_score = st.slider(
+                "최소 역동성 점수",
+                min_value=round(min_score_val, 2),
+                max_value=round(max_score_val, 2),
+                value=round(min_score_val, 2),
+                step=0.5,
+                help="점수가 높을수록 변동폭·거래량·단기 모멘텀이 활발한 종목입니다."
+            )
+        else:
+            min_dynamic_score = 0.0
+
+        min_up_prob = st.slider(
+            "최소 상승확률 (%)",
+            min_value=0.0,
+            max_value=95.0,
+            value=50.0,
+            step=1.0
+        )
+
+        only_positive_exp = st.checkbox("예상 상승률 양수(+) 종목만 보기", value=False)
+
+        st.divider()
         st.markdown("**모델 기준**")
         st.write("매수 검토: 상승확률 ≥ 55%")
         st.write("매도 검토: 상승확률 ≤ 45%")
@@ -163,21 +177,61 @@ def run_streamlit_app():
     signals["Signal"] = signals.apply(dynamic_signal, axis=1)
     signals["보유여부"] = signals["Ticker"].isin(user_holdings)
 
+    # 역동성 및 확률 필터 적용
+    dynamic_mask = pd.Series(True, index=signals.index)
+    if has_dynamic:
+        dynamic_mask &= signals["역동성 점수"].fillna(-1) >= min_dynamic_score
+    dynamic_mask &= signals["상승확률(%)"].fillna(-1) >= min_up_prob
+    if only_positive_exp:
+        dynamic_mask &= signals["예상 상승률(%)"].fillna(-999) > 0
+
+    active_signals = signals[dynamic_mask].copy()
+    if active_signals.empty:
+        active_signals = signals.copy()
+        st.info("슬라이더 조건에 맞는 종목이 없어 전체 분석 종목을 표시합니다.")
+
+    # =====================================================
+    # 5. 데이터 진단
+    # =====================================================
+    with st.expander("데이터 상태 확인", expanded=False):
+        st.write("읽어온 파일:")
+        st.code(str(SIGNALS_FILE.resolve()))
+
+        st.write("전체 종목 수:", len(signals), "| 필터 통과 종목 수:", len(active_signals))
+
+        st.write("시장별 종목 수:")
+        st.dataframe(
+            active_signals["Market"]
+            .value_counts(dropna=False)
+            .rename_axis("Market")
+            .reset_index(name="종목 수"),
+            hide_index=True
+        )
+
+        preview_cols = [
+            c for c in ["Ticker", "Name", "Market", "Date", "Close", "역동성 점수", "상승확률(%)", "예상 상승률(%)"]
+            if c in active_signals.columns
+        ]
+        st.dataframe(active_signals[preview_cols].head(20), width="stretch", hide_index=True)
+
     # =====================================================
     # 6. 상단 KPI
     # =====================================================
-    buy_candidates = signals[signals["Signal"] == "매수 검토"]
+    buy_candidates = active_signals[active_signals["Signal"] == "매수 검토"]
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric("분석 완료 종목", f"{len(signals):,}개")
+    col1.metric("역동적 대상 종목", f"{len(active_signals):,}개", delta=f"전체 {len(signals):,}개 중")
     col2.metric("매수 검토 종목", f"{len(buy_candidates):,}개")
 
-    latest_date = signals["Date"].dropna().max() if not signals["Date"].dropna().empty else "-"
+    latest_date = active_signals["Date"].dropna().max() if not active_signals["Date"].dropna().empty else "-"
     col3.metric("기준 일자", str(latest_date))
 
-    top_stock = signals.sort_values("Up_Probability", ascending=False).iloc[0]
-    top_stock_name = f"{top_stock['Ticker']} ({top_stock['상승확률(%)']}%)"
-    col4.metric("최고 상승 확률 종목", top_stock_name)
+    if has_dynamic:
+        top_dyn = active_signals.sort_values("역동성 점수", ascending=False).iloc[0]
+        col4.metric("최고 역동성 종목", f"{top_dyn['Ticker']} ({top_dyn['역동성 점수']}점)")
+    else:
+        top_stock = active_signals.sort_values("Up_Probability", ascending=False).iloc[0]
+        col4.metric("최고 상승 확률 종목", f"{top_stock['Ticker']} ({top_stock['상승확률(%)']}%)")
 
     st.divider()
 
@@ -185,18 +239,18 @@ def run_streamlit_app():
     # 7. 탭
     # =====================================================
     tab1, tab2, tab3 = st.tabs([
-        "🔥 상승 유망 종목",
+        "🔥 역동적 상승 유망 종목",
         "📊 모의투자 성과",
         "🔍 전체 종목 검색"
     ])
 
     with tab1:
-        st.subheader("AI 일봉 상승 확률 종목")
+        st.subheader("AI 일봉 역동적 종목 랭킹")
 
-        f_col1, f_col2 = st.columns(2)
+        f_col1, f_col2, f_col3 = st.columns(3)
 
         with f_col1:
-            market_options = sorted(signals["Market"].dropna().unique().tolist())
+            market_options = sorted(active_signals["Market"].dropna().unique().tolist())
             market_filter = st.multiselect(
                 "시장 선택",
                 options=market_options,
@@ -211,15 +265,26 @@ def run_streamlit_app():
                 default=["매수 검토", "보유", "관망", "매도 검토"]
             )
 
-        filtered = signals[
-            signals["Market"].isin(market_filter)
-            & signals["Signal"].isin(signal_filter)
+        with f_col3:
+            sort_choices = ["상승확률(%)", "예상 상승률(%)"]
+            if has_dynamic:
+                sort_choices = ["역동성 점수", "상승확률(%)", "예상 상승률(%)"]
+            sort_by = st.selectbox("정렬 기준", options=sort_choices, index=0)
+
+        filtered = active_signals[
+            active_signals["Market"].isin(market_filter)
+            & active_signals["Signal"].isin(signal_filter)
         ].copy()
 
-        filtered = filtered.sort_values("Up_Probability", ascending=False).head(30)
+        filtered = filtered.sort_values(
+            [sort_by, "상승확률(%)"], ascending=[False, False]
+        ).head(30)
 
         display_cols = [
-            c for c in ["Ticker", "Name", "Market", "Date", "Close", "Dynamic_Score", "상승확률(%)", "예상 상승률(%)", "Signal"]
+            c for c in [
+                "Ticker", "Name", "Market", "Date", "Close",
+                "역동성 점수", "상승확률(%)", "예상 상승률(%)", "Signal"
+            ]
             if c in filtered.columns
         ]
 
@@ -234,14 +299,14 @@ def run_streamlit_app():
                 "Market": "시장",
                 "Date": "기준일",
                 "Close": "종가",
-                "Dynamic_Score": "역동성 점수",
+                "역동성 점수": "역동성 점수",
                 "상승확률(%)": "상승확률(%)",
                 "예상 상승률(%)": "예상 상승률(%)",
                 "Signal": "AI 시그널"
             }
             st.dataframe(
                 filtered[display_cols].rename(columns=rename_map),
-                use_container_width=True,
+                width="stretch",
                 hide_index=True
             )
 
@@ -270,7 +335,7 @@ def run_streamlit_app():
                         "AI 수익률(%)", "단순보유 수익률(%)",
                         "최대낙폭 MDD(%)", "정확도(%)"
                     ]],
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True
                 )
         else:
@@ -302,10 +367,13 @@ def run_streamlit_app():
 
         st.write(f"검색 결과: {len(res)}개")
         search_cols = [
-            c for c in ["Ticker", "Name", "Market", "Date", "Close", "Dynamic_Score", "상승확률(%)", "예상 상승률(%)", "Signal"]
+            c for c in [
+                "Ticker", "Name", "Market", "Date", "Close",
+                "역동성 점수", "상승확률(%)", "예상 상승률(%)", "Signal"
+            ]
             if c in res.columns
         ]
-        st.dataframe(res[search_cols], use_container_width=True, hide_index=True)
+        st.dataframe(res[search_cols], width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":
