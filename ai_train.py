@@ -25,23 +25,23 @@ load_dotenv(dotenv_path=ENV_FILE)
 warnings.filterwarnings("ignore")
 
 # =========================================================
-# 설정 (분봉 + 역동성 필터)
+# 설정 (일봉 + 역동성 필터)
 # =========================================================
-INTERVAL = "15m"          # 분봉 주기: "1m", "5m", "15m", "30m", "60m"
-INTRADAY_PERIOD = "30d"  # 분봉 조회 기간 (보통 최대 60d 이내 권장)
+INTERVAL = "1d"
+DAILY_PERIOD = "2y"
 
 BUY_THRESHOLD = 0.55
 SELL_THRESHOLD = 0.45
 
-MIN_TRAIN_ROWS = 200
-MAX_ROWS_PER_STOCK = 2000
+MIN_TRAIN_ROWS = 120
+MAX_ROWS_PER_STOCK = 800
 
-# "밋밋하지 않고 역동적인 그래프" 판별 기준
-MIN_AVG_RANGE_PCT = 0.0035  # 평균 봉 고저폭 >= 0.35%
-MIN_RETURN_STD = 0.0025     # 분봉 수익률 표준편차 >= 0.25%
-MIN_MAX_VOL_RATIO = 2.5     # 최근 구간 최대 거래량 / 20봉 평균 거래량 >= 2.5배
+# 일봉 기준 "역동적인 그래프" 판별 기준
+MIN_AVG_RANGE_PCT = 0.020   # 평균 일중 고저폭 >= 2.0%
+MIN_RETURN_STD = 0.015      # 일간 수익률 표준편차 >= 1.5%
+MIN_MAX_VOL_RATIO = 2.0     # 최근 구간 최대 거래량 / 20일 평균 거래량 >= 2.0배
 
-MAX_STOCKS = None            # 15분 주기 안정 실행을 위해 권장 (전체는 None)
+MAX_STOCKS = None            # 전체 대상 시 None (안정적 실행을 위해 제한 권장)
 MAX_WORKERS = 6
 REQUEST_DELAY = 0.1
 HOLDINGS = set()
@@ -66,15 +66,12 @@ FEATURE_COLS = [
 ]
 
 
-# =========================================================
-# 모델 생성
-# =========================================================
 def create_classifier():
     return HistGradientBoostingClassifier(
         max_iter=200,
         max_depth=6,
         learning_rate=0.05,
-        min_samples_leaf=80,
+        min_samples_leaf=40,
         l2_regularization=1.0,
         random_state=42
     )
@@ -85,15 +82,12 @@ def create_regressor():
         max_iter=200,
         max_depth=6,
         learning_rate=0.05,
-        min_samples_leaf=80,
+        min_samples_leaf=40,
         l2_regularization=1.0,
         random_state=43
     )
 
 
-# =========================================================
-# 안전한 CSV 저장
-# =========================================================
 def save_csv_safely(data, path, index=False, index_label=None):
     path = Path(path)
     temp_path = path.with_name(f"{path.stem}_{os.getpid()}_{time.time_ns()}_temp{path.suffix}")
@@ -106,13 +100,9 @@ def save_csv_safely(data, path, index=False, index_label=None):
     temp_path.replace(path)
 
 
-# =========================================================
-# 종목 목록 조회 (미국 NASDAQ/NYSE 일반 보통주 중심)
-# =========================================================
 def is_clean_common_ticker(symbol):
     if not symbol or not re.match(r"^[A-Z]{1,5}$", symbol):
         return False
-    # NASDAQ 5자리 접미사 중 워런트(W), 유닛(U), 권리(R), 우선주/기타(P, Q, Z) 제외
     if len(symbol) == 5 and symbol[-1] in {"W", "U", "R", "P", "Q", "Z"}:
         return False
     return True
@@ -162,7 +152,6 @@ def get_us_tickers():
         merged = pd.concat(frames, ignore_index=True).dropna(subset=["Code"])
         merged = merged.drop_duplicates(subset=["Code"]).reset_index(drop=True)
 
-        # 주요 종목을 앞쪽에 배치해 MAX_STOCKS 제한 시에도 우선 포함되도록 정렬
         rank_map = {t: idx for idx, t in enumerate(priority_tickers)}
         merged["_prio"] = merged["Code"].map(lambda c: rank_map.get(c, len(priority_tickers)))
         merged = merged.sort_values(["_prio", "Code"]).drop(columns=["_prio"]).reset_index(drop=True)
@@ -173,10 +162,7 @@ def get_us_tickers():
     return pd.DataFrame({"Code": priority_tickers, "Name": priority_tickers, "Market": "US"})
 
 
-# =========================================================
-# 분봉 데이터 수집 및 캐싱
-# =========================================================
-def get_intraday_data(ticker):
+def get_daily_data(ticker):
     safe_ticker = ticker.replace("^", "_").replace(".", "_")
     cache_file = CACHE_DIR / f"US_{safe_ticker}_{INTERVAL}.csv"
 
@@ -190,18 +176,16 @@ def get_intraday_data(ticker):
     fetched_from_remote = False
     if not old_data.empty:
         last_ts = pd.Timestamp(old_data.index.max())
-        if last_ts.tzinfo is not None:
-            now_ts = pd.Timestamp.now(tz=last_ts.tzinfo)
-        else:
-            now_ts = pd.Timestamp.now()
-        if (now_ts - last_ts).total_seconds() < 900:
+        now_ts = pd.Timestamp.now(tz=last_ts.tzinfo) if last_ts.tzinfo is not None else pd.Timestamp.now()
+        # 일봉 캐시는 6시간 이내면 재사용
+        if (now_ts - last_ts).total_seconds() < 6 * 3600:
             return old_data, False
 
     fetched_from_remote = True
     try:
         df = yf.download(
             ticker,
-            period=INTRADAY_PERIOD,
+            period=DAILY_PERIOD,
             interval=INTERVAL,
             auto_adjust=False,
             progress=False,
@@ -234,10 +218,7 @@ def get_intraday_data(ticker):
         return (old_data if not old_data.empty else None), fetched_from_remote
 
 
-# =========================================================
-# 분봉 피처 및 역동성 계산
-# =========================================================
-def compute_intraday_features(df):
+def compute_daily_features(df):
     out = df.copy()
     out["Return_1"] = out["Close"].pct_change()
     out["Return_3"] = out["Close"].pct_change(3)
@@ -279,7 +260,7 @@ def compute_intraday_features(df):
 
     out["Dynamic_Score"] = (
         out["Bar_Range"].fillna(0) * out["Volume_Ratio"].fillna(1).clip(0, 10)
-    ).rolling(12).mean()
+    ).rolling(10).mean()
 
     out["Target_Return"] = out["Close"].shift(-3) / out["Close"].shift(-1) - 1
     out["Target"] = (out["Target_Return"] > 0).astype(np.int8)
@@ -290,7 +271,7 @@ def compute_intraday_features(df):
 
 
 def is_dynamic_enough(ind_df):
-    recent = ind_df.tail(120)
+    recent = ind_df.tail(60)
     avg_range = recent["Bar_Range"].mean()
     ret_std = recent["Return_1"].std()
     max_vol_ratio = recent["Volume_Ratio"].max()
@@ -303,13 +284,10 @@ def is_dynamic_enough(ind_df):
         ret_std >= MIN_RETURN_STD and
         max_vol_ratio >= MIN_MAX_VOL_RATIO
     )
-    score = float(avg_range * 1000 + ret_std * 1000 + min(max_vol_ratio, 10.0))
+    score = float(avg_range * 100 + ret_std * 100 + min(max_vol_ratio, 10.0))
     return passed, score
 
 
-# =========================================================
-# 종목 전처리 워커
-# =========================================================
 def prepare_dynamic_stock(row_tuple):
     ticker = str(row_tuple.Code)
     name = row_tuple.Name
@@ -317,14 +295,14 @@ def prepare_dynamic_stock(row_tuple):
 
     fetched = False
     try:
-        data, fetched = get_intraday_data(ticker)
+        data, fetched = get_daily_data(ticker)
         if fetched and REQUEST_DELAY > 0:
             time.sleep(REQUEST_DELAY)
 
-        if data is None or len(data) < 250:
+        if data is None or len(data) < 150:
             return None
 
-        ind = compute_intraday_features(data)
+        ind = compute_daily_features(data)
         passed, dyn_score = is_dynamic_enough(ind)
         if not passed:
             return None
@@ -343,13 +321,13 @@ def prepare_dynamic_stock(row_tuple):
         if len(trainable) > MAX_ROWS_PER_STOCK:
             trainable = trainable.tail(MAX_ROWS_PER_STOCK)
 
-        y_ret = np.clip(trainable["Target_Return"].to_numpy(dtype=np.float32), -0.25, 0.25)
+        y_ret = np.clip(trainable["Target_Return"].to_numpy(dtype=np.float32), -0.35, 0.35)
 
         return {
             "ticker": ticker,
             "name": name,
             "market": market,
-            "datetime": str(latest_ts),
+            "date": str(pd.Timestamp(latest_ts).date()),
             "close": float(data.loc[latest_ts, "Close"]),
             "dynamic_score": round(dyn_score, 4),
             "X_train": trainable[FEATURE_COLS].to_numpy(dtype=np.float32),
@@ -365,9 +343,6 @@ def prepare_dynamic_stock(row_tuple):
         return None
 
 
-# =========================================================
-# 메인 파이프라인
-# =========================================================
 def run_analysis_pipeline(max_stocks=MAX_STOCKS):
     start_all = time.time()
     tickers = get_us_tickers()
@@ -379,7 +354,7 @@ def run_analysis_pipeline(max_stocks=MAX_STOCKS):
         tickers = tickers.head(max_stocks)
 
     total = len(tickers)
-    print(f"[1/3] {INTERVAL} 분봉 수집 및 역동적 종목 필터링 시작 ({total}개 대상, 워커 {MAX_WORKERS})")
+    print(f"[1/3] {INTERVAL} 일봉 수집 및 역동적 종목 필터링 시작 ({total}개 대상, 워커 {MAX_WORKERS})")
 
     items = []
     done = 0
@@ -435,7 +410,7 @@ def run_analysis_pipeline(max_stocks=MAX_STOCKS):
             "Ticker": item["ticker"],
             "Name": item["name"],
             "Market": item["market"],
-            "Datetime": item["datetime"],
+            "Date": item["date"],
             "Close": item["close"],
             "Dynamic_Score": item["dynamic_score"],
             "Up_Probability": round(p, 4),
