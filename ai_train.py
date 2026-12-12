@@ -51,14 +51,14 @@ SELL_THRESHOLD = 0.45
 MIN_TRAIN_ROWS = 300
 MAX_ROWS_PER_STOCK = 1500  # 종목당 최근 1,500거래일(~6년)만 사용해 메모리·학습 시간 최적화
 
-# 역동적 종목 필터 설정 (필요에 따라 수치 조절)
+# 역동적 종목 필터 설정 (완화된 기본값)
 ENABLE_DYNAMIC_FILTER = True
-MIN_VOLATILITY_20 = 0.025          # 최근 20일 일간수익률 표준편차 >= 2.5%
-MIN_DAILY_RANGE = 0.03             # 최근일 (고가-저가)/종가 >= 3.0%
-MIN_VOLUME_RATIO = 1.10            # 최근일 거래량 / 20일 평균 거래량 >= 1.10배
-MIN_ABS_RETURN_5 = 0.03            # 최근 5거래일 절대 수익률 >= 3.0%
-MIN_KR_TRADING_VALUE = 1_000_000_000   # 국내 최소 최근일 추정 거래대금(10억원)
-MIN_US_TRADING_VALUE = 2_000_000       # 미국 최소 최근일 추정 거래대금(200만 달러)
+MIN_VOLATILITY_20 = 0.015              # 최근 20일 일간수익률 표준편차 >= 1.5%
+MIN_DAILY_RANGE = 0.02                 # 최근일 (고가-저가)/종가 >= 2.0%
+MIN_VOLUME_RATIO = 0.90                # 최근일 거래량 / 20일 평균 거래량 >= 0.90배
+MIN_ABS_RETURN_5 = 0.02                # 최근 5거래일 절대 수익률 >= 2.0%
+MIN_KR_TRADING_VALUE = 300_000_000     # 국내 최소 최근일 추정 거래대금(3억원)
+MIN_US_TRADING_VALUE = 500_000         # 미국 최소 최근일 추정 거래대금(50만 달러)
 
 MAX_STOCKS = None          # 테스트 시 200 등으로 제한 가능
 MAX_WORKERS = 6            # 데이터 수집 + 피처 계산 병렬 워커 수

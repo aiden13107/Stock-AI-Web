@@ -7,16 +7,36 @@ import streamlit as st
 warnings.filterwarnings("ignore")
 
 # =========================================================
-# 1. 경로 설정 (일봉 분석 결과 기준)
+# 1. 경로 설정 (multi_stock_results 우선, 없으면 기존 경로 폴백)
 # =========================================================
-BASE_DIR = Path("intraday_dynamic_results")
-OUTPUT_DIR = BASE_DIR / "results"
+CANDIDATE_SIGNALS_FILES = [
+    Path("multi_stock_results/results/latest_signals.csv"),
+    Path("intraday_dynamic_results/results/latest_signals_1d.csv"),
+]
 
-SIGNALS_FILE = OUTPUT_DIR / "latest_signals_1d.csv"
-METRICS_FILE = OUTPUT_DIR / "backtest_by_stock.csv"
-CURVE_FILE = OUTPUT_DIR / "portfolio_curve.csv"
+CANDIDATE_METRICS_FILES = [
+    Path("multi_stock_results/results/backtest_by_stock.csv"),
+    Path("intraday_dynamic_results/results/backtest_by_stock.csv"),
+]
+
+CANDIDATE_CURVE_FILES = [
+    Path("multi_stock_results/results/portfolio_curve.csv"),
+    Path("intraday_dynamic_results/results/portfolio_curve.csv"),
+]
 
 INITIAL_CASH = 10_000_000
+
+
+def resolve_existing_file(candidates):
+    for p in candidates:
+        if p.exists():
+            return p
+    return candidates[0]
+
+
+SIGNALS_FILE = resolve_existing_file(CANDIDATE_SIGNALS_FILES)
+METRICS_FILE = resolve_existing_file(CANDIDATE_METRICS_FILES)
+CURVE_FILE = resolve_existing_file(CANDIDATE_CURVE_FILES)
 
 
 # =========================================================
@@ -75,7 +95,7 @@ def load_signals():
     df["Market_Group"] = df["Market"].apply(normalize_market_group)
     df["Date"] = df["Date"].fillna("").astype(str).str.strip()
 
-    for col in ["Up_Probability", "Expected_Return_Pct", "Close", "Dynamic_Score"]:
+    for col in ["Up_Probability", "Expected_Return_Pct", "Close", "Dynamic_Score", "Volatility_20", "Daily_Range", "Volume_Ratio"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
 
@@ -94,18 +114,18 @@ def load_signals():
 # =========================================================
 def run_streamlit_app():
     st.set_page_config(
-        page_title="AI 일봉 역동적 종목 대시보드",
+        page_title="AI 역동적 종목 대시보드 (KR+US)",
         page_icon="⚡",
         layout="wide"
     )
 
-    st.title("⚡ AI 일봉 역동적 상승 유망 종목 대시보드")
-    st.caption("국내(KR/KOSPI/KOSDAQ) 및 미국(US) 일봉 데이터와 역동성 지표를 기반으로 움직임이 살아있는 종목을 표시합니다.")
+    st.title("⚡ AI 역동적 상승 유망 종목 대시보드 (국내 + 미국)")
+    st.caption(f"현재 불러온 결과 파일: `{SIGNALS_FILE}`")
 
     signals = load_signals()
 
     if signals is None:
-        st.warning("일봉 분석 결과 파일(`latest_signals_1d.csv`)을 찾을 수 없거나 필수 컬럼이 없습니다.")
+        st.warning("분석 결과 파일(`multi_stock_results/results/latest_signals.csv`)을 찾을 수 없습니다.")
         st.code("python ai_train.py")
         return
 
@@ -143,17 +163,19 @@ def run_streamlit_app():
         has_dynamic = "역동성 점수" in signals.columns and signals["역동성 점수"].notna().any()
 
         if has_dynamic:
-            min_score_val = float(signals["역동성 점수"].quantile(0.25))
+            min_score_val = float(signals["역동성 점수"].min())
             max_score_val = float(signals["역동성 점수"].max())
+            default_score_val = float(signals["역동성 점수"].quantile(0.2))
             if min_score_val >= max_score_val:
                 min_score_val = 0.0
-                max_score_val = max(10.0, min_score_val + 1.0)
+                max_score_val = 10.0
+                default_score_val = 0.0
 
             min_dynamic_score = st.slider(
                 "최소 역동성 점수",
                 min_value=round(min_score_val, 2),
                 max_value=round(max_score_val, 2),
-                value=round(min_score_val, 2),
+                value=round(max(min_score_val, min(default_score_val, max_score_val)), 2),
                 step=0.5,
                 help="점수가 높을수록 변동폭·거래량·단기 모멘텀이 활발한 종목입니다."
             )
@@ -164,7 +186,7 @@ def run_streamlit_app():
             "최소 상승확률 (%)",
             min_value=0.0,
             max_value=95.0,
-            value=50.0,
+            value=0.0,
             step=1.0
         )
 
@@ -207,6 +229,7 @@ def run_streamlit_app():
 
     kr_active = active_signals[active_signals["Market_Group"] == "KR"].copy()
     kr_all = signals[signals["Market_Group"] == "KR"].copy()
+    us_active = active_signals[active_signals["Market_Group"] == "US"].copy()
 
     # =====================================================
     # 5. 데이터 진단
@@ -219,15 +242,14 @@ def run_streamlit_app():
             "전체 종목 수:", len(signals),
             "| 국내 종목 수:", len(kr_all),
             "| 필터 통과 종목 수:", len(active_signals),
-            "(국내:", len(kr_active), "개)"
+            f"(국내 {len(kr_active)}개 / 미국 {len(us_active)}개)"
         )
 
-        st.write("시장 구분별 종목 수:")
         st.dataframe(
-            active_signals["Market_Group"]
+            signals["Market"]
             .value_counts(dropna=False)
-            .rename_axis("시장 구분")
-            .reset_index(name="종목 수"),
+            .rename_axis("Market")
+            .reset_index(name="전체 종목 수"),
             hide_index=True
         )
 
@@ -243,11 +265,7 @@ def run_streamlit_app():
     buy_candidates = active_signals[active_signals["Signal"] == "매수 검토"]
 
     col1, col2, col3, col4 = st.columns(4)
-    col1.metric(
-        "역동적 대상 종목",
-        f"{len(active_signals):,}개",
-        delta=f"국내 {len(kr_active):,}개 포함"
-    )
+    col1.metric("역동적 대상 종목", f"{len(active_signals):,}개", delta=f"국내 {len(kr_active):,}개")
     col2.metric("매수 검토 종목", f"{len(buy_candidates):,}개")
 
     latest_date = active_signals["Date"].dropna().max() if not active_signals["Date"].dropna().empty else "-"
@@ -255,10 +273,10 @@ def run_streamlit_app():
 
     if has_dynamic and not active_signals.empty:
         top_dyn = active_signals.sort_values("역동성 점수", ascending=False).iloc[0]
-        col4.metric("최고 역동성 종목", f"{top_dyn['Ticker']} ({top_dyn['역동성 점수']}점)")
+        col4.metric("최고 역동성 종목", f"{top_dyn['Name'] or top_dyn['Ticker']} ({top_dyn['역동성 점수']}점)")
     else:
         top_stock = active_signals.sort_values("Up_Probability", ascending=False).iloc[0]
-        col4.metric("최고 상승 확률 종목", f"{top_stock['Ticker']} ({top_stock['상승확률(%)']}%)")
+        col4.metric("최고 상승 확률 종목", f"{top_stock['Name'] or top_stock['Ticker']} ({top_stock['상승확률(%)']}%)")
 
     st.divider()
 
@@ -285,7 +303,7 @@ def run_streamlit_app():
     }
 
     with tab1:
-        st.subheader("AI 일봉 역동적 종목 랭킹 (전체 시장)")
+        st.subheader("AI 역동적 종목 랭킹 (국내 + 미국)")
 
         f_col1, f_col2, f_col3 = st.columns(3)
 
@@ -318,7 +336,7 @@ def run_streamlit_app():
 
         filtered = filtered.sort_values(
             [sort_by, "상승확률(%)"], ascending=[False, False]
-        ).head(30)
+        ).head(50)
 
         display_cols = [
             c for c in [
@@ -342,13 +360,13 @@ def run_streamlit_app():
     with tab2:
         st.subheader("🇰🇷 국내 종목 역동적 랭킹")
         if kr_all.empty:
-            st.warning("CSV 데이터에 국내(KR / KOSPI / KOSDAQ) 종목이 포함되어 있지 않습니다. 분석 스크립트에서 국내 종목이 함께 생성되었는지 확인해 주세요.")
+            st.warning("현재 CSV에 국내(KR / KOSPI / KOSDAQ) 종목이 없습니다. `.env`에 `KRX_ID`, `KRX_PW`를 설정한 뒤 분석 스크립트를 실행해 주세요.")
         else:
-            kr_sub_markets = sorted(kr_active["Market"].dropna().unique().tolist())
+            kr_sub_markets = sorted(kr_all["Market"].dropna().unique().tolist())
             selected_kr_markets = st.multiselect(
                 "국내 세부 시장 선택",
-                options=kr_sub_markets if kr_sub_markets else sorted(kr_all["Market"].dropna().unique().tolist()),
-                default=kr_sub_markets if kr_sub_markets else sorted(kr_all["Market"].dropna().unique().tolist()),
+                options=kr_sub_markets,
+                default=kr_sub_markets,
                 key="kr_market_filter"
             )
 
