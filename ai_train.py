@@ -42,7 +42,7 @@ MIN_RETURN_STD = 0.0025     # 분봉 수익률 표준편차 >= 0.25%
 MIN_MAX_VOL_RATIO = 2.5     # 최근 구간 최대 거래량 / 20봉 평균 거래량 >= 2.5배
 
 MAX_STOCKS = None            # 15분 주기 안정 실행을 위해 권장 (전체는 None)
-MAX_WORKERS = 4
+MAX_WORKERS = 6
 REQUEST_DELAY = 0.1
 HOLDINGS = set()
 
