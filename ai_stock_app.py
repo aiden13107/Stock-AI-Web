@@ -417,4 +417,33 @@ def run_streamlit_app():
             options=["전체", "KR (국내)", "US (미국)"]
         )
 
-        res
+        res = signals.copy()
+        if search_market == "KR (국내)":
+            res = res[res["Market_Group"] == "KR"]
+        elif search_market == "US (미국)":
+            res = res[res["Market_Group"] == "US"]
+
+        if search_query.strip():
+            query = search_query.strip()
+            res = res[
+                res["Name"].str.contains(query, case=False, na=False)
+                | res["Ticker"].str.contains(query, case=False, na=False)
+            ]
+
+        st.write(f"검색 결과: {len(res)}개")
+        search_cols = [
+            c for c in [
+                "Ticker", "Name", "Market", "Date", "Close",
+                "역동성 점수", "상승확률(%)", "예상 상승률(%)", "Signal"
+            ]
+            if c in res.columns
+        ]
+        st.dataframe(
+            res[search_cols].rename(columns=rename_map),
+            width="stretch",
+            hide_index=True
+        )
+
+
+if __name__ == "__main__":
+    run_streamlit_app()
