@@ -2,7 +2,7 @@ name: Update Intraday Dynamic Signals
 
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    - cron: "15,30,45,0 * * * *"
   workflow_dispatch:
 
 permissions:
